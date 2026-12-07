@@ -30,7 +30,7 @@
 <p id="speechStatus" class="hint" role="status"></p>
 <div class="row"><label>已有录音 <input id="questionAudioFile" type="file" accept="audio/*,.webm,.m4a"></label>
 <button id="retryQuestionTranscription" type="button" hidden>重新转写</button></div>
-<section id="playback" hidden aria-label="录音回放"><audio id="audio" controls></audio><div class="row"><a id="download" class="download" download>下载录音</a></div></section>
+<section id="playback" hidden aria-label="录音回放"><audio id="audio" controls preload="metadata"></audio><div class="row"><a id="download" class="download" download>下载录音</a></div></section>
 <label for="practiceBank">面试学习题库</label>
 <p class="hint">选题后可以先口述，再看澄清问题、完整示范和资料出处。美国大厂专题为官方资料启发的模拟题。</p>
 <div class="row"><select id="practiceBank" disabled><option value="">选择一道面试题</option></select><button id="usePracticeQuestion" type="button" disabled>用这道题练习</button></div>
@@ -69,7 +69,7 @@
   <p class="hint" id="answerTranscriptionStatus" role="status">开启后，结束录音时会在浏览器里转写，再尝试分析。</p>
   <div class="row"><button id="answerStart" type="button">开始回答</button><button id="answerStop" type="button" disabled>结束回答</button><output id="answerTime" aria-label="作答时长">0:00</output></div>
   <p id="answerStatus" role="status"></p>
-  <div id="answerPlayback" hidden><audio id="answerAudio" controls></audio><div class="row"><a class="download" id="answerDownload" download>下载回答</a></div></div>
+  <div id="answerPlayback" hidden><audio id="answerAudio" controls preload="metadata"></audio><div class="row"><a class="download" id="answerDownload" download>下载回答</a></div></div>
 </section>
 <section class="practice-card" id="answerReview" aria-labelledby="answerReviewTitle">
   <h2 id="answerReviewTitle">4. 分析我的回答</h2>
@@ -130,24 +130,57 @@ function setBusy(busy) {
   language.disabled = busy;
 }
 
+let phoneContext;
+
 function preparePhoneAudio() {
   const Context = window.AudioContext || window.webkitAudioContext;
   if (!mobileMode || !Context) return null;
-  let context;
   try {
-    context = new Context();
-    if (typeof context.createScriptProcessor === 'function') {
-      const ready = context.resume().then(() => context.state === 'running', () => false);
-      return { context, ready };
-    }
-  } catch {}
-  if (context && context.state !== 'closed') void context.close().catch(() => {});
-  return null;
+    if (!phoneContext || phoneContext.state === 'closed') phoneContext = new Context();
+    if (typeof phoneContext.createScriptProcessor !== 'function') return null;
+    const context = phoneContext;
+    const ready = context.state === 'running'
+      ? Promise.resolve(true)
+      : context.resume().then(() => context.state === 'running', () => false);
+    return { context, ready };
+  } catch {
+    return null;
+  }
 }
 
-function closePhoneAudio(prepared) {
-  const context = prepared?.context;
+function closePhoneAudio() {
+  const context = phoneContext;
+  phoneContext = undefined;
   if (context && context.state !== 'closed') void context.close().catch(() => {});
+}
+
+async function requestRecordingMicrophone() {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('当前浏览器没有可用的麦克风。');
+  let timer, expired = false;
+  try {
+    return await Promise.race([
+      navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
+        if (expired) {
+          stream.getTracks().forEach(track => track.stop());
+          throw new Error('麦克风请求已经超时。');
+        }
+        return stream;
+      }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          expired = true;
+          reject(new Error('麦克风没有响应。请检查权限或关闭占用麦克风的应用，然后重新录制。'));
+        }, 20000);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function pauseRecordingPlayers() {
+  audio.pause();
+  answerAudio.pause();
 }
 
 function encodePcmWave(chunks, sampleRate) {
@@ -197,7 +230,6 @@ function phonePcmRecorder(prepared, stream) {
       processor.onaudioprocess = null;
       source.disconnect(); processor.disconnect(); muted.disconnect();
       const data = encodePcmWave(parts, context.sampleRate);
-      closePhoneAudio(prepared);
       queueMicrotask(() => {
         recorder.ondataavailable?.({ data });
         recorder.onstop?.();
@@ -221,7 +253,6 @@ async function createInterviewRecorder(stream, prepared) {
       if (ready) return phonePcmRecorder(prepared, stream);
     } catch {}
     finally { clearTimeout(timer); }
-    closePhoneAudio(prepared);
   }
   if (!window.MediaRecorder) throw new Error('此浏览器无法录音。可以先用录音 App 保存，再用「已有录音」导入。');
   return new MediaRecorder(stream);
@@ -275,12 +306,15 @@ function finish(session) {
   const blob = new Blob(session.chunks, { type: session.recorder.mimeType || session.chunks[0]?.type || 'audio/webm' });
   if (!blob.size) {
     questionFile.disabled = false;
+    playback.hidden = !audioUrl;
+    retryQuestion.hidden = !questionAudio;
     status.textContent = '这次录音没有保存出音频。请重录，或导入已有录音。';
     return;
   }
   if (audioUrl) URL.revokeObjectURL(audioUrl);
   audioUrl = URL.createObjectURL(blob);
   audio.src = download.href = audioUrl;
+  audio.load();
   download.download = 'AI-面试提问.' + recordingExtension(blob.type);
   playback.hidden = false;
   status.textContent = '录音已结束，可以回听或下载。';
@@ -293,12 +327,13 @@ start.onclick = async () => {
   setBusy(true);
   questionFile.disabled = true;
   const useMic = questionSource.value === 'mic';
+  if (useMic) pauseRecordingPlayers();
   const phoneAudio = useMic ? preparePhoneAudio() : null;
   status.textContent = useMic ? '正在请求麦克风权限。' : '请选择面试标签页，并启用「同时共享标签页音频」。';
   let stream;
   try {
     stream = useMic
-      ? await navigator.mediaDevices.getUserMedia({ audio: true })
+      ? await requestRecordingMicrophone()
       : await navigator.mediaDevices.getDisplayMedia({
       video: { displaySurface: 'browser' },
       audio: { suppressLocalAudioPlayback: false },
@@ -323,15 +358,7 @@ start.onclick = async () => {
     }
     recorder.start();
     current = session;
-    if (audioUrl) {
-      audio.pause();
-      audio.removeAttribute('src');
-      audio.load();
-      URL.revokeObjectURL(audioUrl);
-      audioUrl = undefined;
-      playback.hidden = true;
-    }
-    questionAudio = undefined;
+    playback.hidden = true;
     retryQuestion.hidden = true;
     question.value = '';
     updateRecommendation();
@@ -341,7 +368,6 @@ start.onclick = async () => {
     session.timer = setInterval(() => updateClock(session), 250);
     status.textContent = useMic ? '正在用麦克风录制提问。' : '正在录制所选标签页的声音。';
   } catch (error) {
-    closePhoneAudio(phoneAudio);
     stream?.getTracks().forEach(track => track.stop());
     setBusy(false);
     questionFile.disabled = false;
@@ -395,10 +421,11 @@ function endAnswer() {
 
 answerStart.onclick = async () => {
   answerStart.disabled = true;
+  pauseRecordingPlayers();
   const phoneAudio = preparePhoneAudio();
   let stream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream = await requestRecordingMicrophone();
     const recorder = await createInterviewRecorder(stream, phoneAudio);
     const session = { recorder, stream, chunks: [], started: performance.now(),
       question: question.value.trim(), autoTranscribe: replyTranscription.checked, locale: replyLanguage.value };
@@ -419,6 +446,7 @@ answerStart.onclick = async () => {
       if (answerUrl) URL.revokeObjectURL(answerUrl);
       answerUrl = URL.createObjectURL(blob);
       answerAudio.src = answerDownload.href = answerUrl;
+      answerAudio.load();
       answerDownload.download = '我的面试回答.' + recordingExtension(blob.type);
       answerPlayback.hidden = false;
       answerStatus.textContent = '回答录音已完成。';
@@ -434,11 +462,12 @@ answerStart.onclick = async () => {
     showAnswerTime(session);
     session.timer = setInterval(() => showAnswerTime(session), 250);
     answerStatus.textContent = '正在用麦克风录制回答。';
-  } catch {
-    closePhoneAudio(phoneAudio);
+  } catch (error) {
     stream?.getTracks().forEach(track => track.stop());
     answerStart.disabled = false;
-    answerStatus.textContent = '无法使用麦克风。请检查浏览器的麦克风权限后重试。';
+    answerStatus.textContent = error.name === 'NotAllowedError'
+      ? '麦克风未授权，请检查浏览器的网站权限。'
+      : error.message || '无法使用麦克风。';
   }
 };
 answerStop.onclick = endAnswer;
@@ -859,11 +888,13 @@ stopGeneration.onclick = () => {
   generationStatus.textContent = '已停止生成。';
   refreshGeneration();
 };
-window.addEventListener('pagehide', () => {
+window.addEventListener('pagehide', event => {
+  if (event.persisted) return;
   activeGeneration?.controller.abort();
   reviewRun?.controller.abort();
   baseModelSession?.destroy();
   baseModelSession = undefined;
+  closePhoneAudio();
   closePortableModel(new Error('页面已关闭。'));
 });
 copyPrompt.onclick = async () => {
@@ -1017,9 +1048,10 @@ import { env, pipeline, TextStreamer, InterruptableStoppingCriteria } from "http
 env.allowLocalModels = false;
 env.useBrowserCache = true;
 env.backends.onnx.wasm.numThreads = 1;
-let generator, stopping;
+let generator, stopping, cancelledId;
 self.onmessage = async ({ data }) => {
   if (data.type === "cancel") {
+    cancelledId = data.id;
     stopping?.interrupt();
     return;
   }
@@ -1028,7 +1060,7 @@ self.onmessage = async ({ data }) => {
     if (!generator) {
       const adapter = await navigator.gpu?.requestAdapter();
       if (!adapter?.features.has("shader-f16")) throw new Error("此设备暂不支持手机答题模型所需的 WebGPU。");
-      send("status", "首次使用，正在下载本地答题模型…");
+      send("status", "正在载入手机答题模型…");
       generator = await pipeline("text-generation", "onnx-community/Qwen2.5-0.5B-Instruct-ONNX-MHA", {
         device: "webgpu", dtype: "q4f16",
         progress_callback: event => {
@@ -1038,7 +1070,7 @@ self.onmessage = async ({ data }) => {
         }
       });
     }
-    if (data.type === "prepare") {
+    if (data.type === "prepare" || cancelledId === data.id) {
       send("done");
       return;
     }
@@ -1056,6 +1088,7 @@ self.onmessage = async ({ data }) => {
     send("error", error.message || "本地答题模型启动失败。");
   } finally {
     stopping = undefined;
+    if (cancelledId === data.id) cancelledId = undefined;
   }
 };
 `;
@@ -1094,10 +1127,16 @@ function usePortableModel(type, { prompt, signal, progress, chunk } = {}) {
   }
   return new Promise((resolve, reject) => {
     const id = ++localSequence;
-    let timeout;
-    const abort = () => closePortableModel(new Error('已停止生成。'));
+    let timeout, cancelTimer;
+    const abort = () => {
+      if (!localGenerationWorker) return;
+      cancelTimer = setTimeout(() => closePortableModel(new Error('本地模型没有响应。')), 12000);
+      try { localGenerationWorker.postMessage({ id, type: 'cancel' }); }
+      catch { closePortableModel(new Error('本地模型没有响应。')); }
+    };
     const finish = error => {
       clearTimeout(timeout);
+      clearTimeout(cancelTimer);
       signal?.removeEventListener('abort', abort);
       localRequest = undefined;
       if (error) reject(error);
@@ -1140,7 +1179,7 @@ prepareAnswer.onclick = async () => {
       portableReady = true;
     }
     autoAnswer.checked = true;
-    generationStatus.textContent = '模型已就绪。转写或搜索后会自动生成新答案。';
+    generationStatus.textContent = '模型已就绪，本页连续录题会复用同一个模型。';
     requestAutomaticAnswer();
   } catch (error) {
     generationStatus.textContent = error.message || '模型准备失败。可以先查看题库标准答案。';
@@ -1185,7 +1224,7 @@ self.onmessage = ({ data }) => {
     const send = (type, value) => self.postMessage({ id, type, value });
     try {
       if (!engine) {
-        send("progress", "首次使用，正在下载语音模型…");
+        send("progress", "正在载入语音模型…");
         engine = await pipeline("automatic-speech-recognition", "onnx-community/whisper-tiny", {
           device: "wasm", dtype: "q8",
           progress_callback: event => {
@@ -1209,7 +1248,7 @@ self.onmessage = ({ data }) => {
 `;
 
 const speechJobs = new Map();
-let speechWorker, speechJobId = 0;
+let speechWorker, speechJobId = 0, speechQueue = Promise.resolve();
 function resetSpeechWorker(message) {
   speechWorker?.terminate();
   speechWorker = undefined;
@@ -1315,13 +1354,30 @@ async function transcribeAudio(blob, locale, onProgress) {
   for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
   if (samples.length < 3200 || peak < 0.0005) throw new Error('录音太短或几乎没有声音。请检查音源后再试。');
 
+  const task = speechQueue.then(async () => {
+    const language = locale === 'auto' ? '' : locale.slice(0, 2);
+    try {
+      return await sendSpeechJob(samples, language, onProgress);
+    } catch (error) {
+      if (error.message.includes('超时')) throw error;
+      resetSpeechWorker('转写模型已重启。');
+      onProgress('正在重试这段录音的转写…');
+      return sendSpeechJob(samples, language, onProgress);
+    }
+  });
+  speechQueue = task.catch(() => {});
+  return task;
+}
+
+function sendSpeechJob(samples, language, onProgress) {
   const worker = getSpeechWorker();
   const id = ++speechJobId;
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => resetSpeechWorker('语音转写超时。请缩短录音或检查网络后重试。'), 240000);
     speechJobs.set(id, { resolve, reject, onProgress, timeout });
     try {
-      worker.postMessage({ id, samples, language: locale === 'auto' ? '' : locale.slice(0, 2) }, [samples.buffer]);
+      const copy = samples.slice();
+      worker.postMessage({ id, samples: copy, language }, [copy.buffer]);
     } catch (error) {
       clearTimeout(timeout);
       speechJobs.delete(id);
