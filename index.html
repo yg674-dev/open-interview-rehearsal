@@ -27,6 +27,7 @@
 <button id="start">开始录题</button><button id="stop" disabled>停止录音</button><span id="clock" aria-label="录音时长">0:00</span>
 </div>
 <p id="status" role="status"></p>
+<p id="speechStatus" class="hint" role="status"></p>
 <div class="row"><label>已有录音 <input id="questionAudioFile" type="file" accept="audio/*,.webm,.m4a"></label>
 <button id="retryQuestionTranscription" type="button" hidden>重新转写</button></div>
 <section id="playback" hidden aria-label="录音回放"><audio id="audio" controls></audio><div class="row"><a id="download" class="download" download>下载录音</a></div></section>
@@ -36,7 +37,6 @@
 <label for="question">练习题目</label>
 <textarea id="question" rows="4" enterkeyhint="done" placeholder="录音转写会显示在这里，也可以直接输入或修正"></textarea>
 <div class="row"><button id="searchStandardAnswer" type="button">搜索标准答案</button><button id="generateAnswer" type="button" disabled>生成推荐答案</button><button id="stopGeneration" type="button" hidden>停止生成</button><button id="copy">复制题目</button></div>
-<p id="speechStatus" class="hint" role="status"></p>
 </section>
 <section class="practice-card" id="recommendationPanel" aria-labelledby="review-title">
   <h2 id="review-title">2. 推荐答案</h2>
@@ -110,7 +110,7 @@ const mobileMode = document.documentElement.dataset.mode === 'mobile' ||
   new URLSearchParams(window.location.search).get('mode') === 'mobile' ||
   /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
   (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
-const canRecordMic = Boolean(window.MediaRecorder && navigator.mediaDevices?.getUserMedia);
+const canRecordMic = Boolean((window.MediaRecorder || (mobileMode && (window.AudioContext || window.webkitAudioContext))) && navigator.mediaDevices?.getUserMedia);
 const canRecordTab = !mobileMode && Boolean(window.MediaRecorder && navigator.mediaDevices?.getDisplayMedia);
 const deviceHelp = byId('deviceHelp');
 byId('tabSource').disabled = !canRecordTab;
@@ -130,6 +130,119 @@ function setBusy(busy) {
   language.disabled = busy;
 }
 
+function preparePhoneAudio() {
+  const Context = window.AudioContext || window.webkitAudioContext;
+  if (!mobileMode || !Context) return null;
+  let context;
+  try {
+    context = new Context();
+    if (typeof context.createScriptProcessor === 'function') {
+      const ready = context.resume().then(() => context.state === 'running', () => false);
+      return { context, ready };
+    }
+  } catch {}
+  if (context && context.state !== 'closed') void context.close().catch(() => {});
+  return null;
+}
+
+function closePhoneAudio(prepared) {
+  const context = prepared?.context;
+  if (context && context.state !== 'closed') void context.close().catch(() => {});
+}
+
+function encodePcmWave(chunks, sampleRate) {
+  const frames = chunks.reduce((total, chunk) => total + chunk.length, 0);
+  if (!frames) return new Blob([], { type: 'audio/wav' });
+  const buffer = new ArrayBuffer(44 + frames * 2);
+  const view = new DataView(buffer);
+  const put = (offset, text) => {
+    for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+  };
+  put(0, 'RIFF'); view.setUint32(4, buffer.byteLength - 8, true);
+  put(8, 'WAVE'); put(12, 'fmt '); view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  put(36, 'data'); view.setUint32(40, frames * 2, true);
+  let offset = 44;
+  for (const chunk of chunks) {
+    for (const frame of chunk) {
+      const sample = Math.max(-1, Math.min(1, frame));
+      view.setInt16(offset, Math.round(sample * (sample < 0 ? 32768 : 32767)), true);
+      offset += 2;
+    }
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+function phonePcmRecorder(prepared, stream) {
+  const { context } = prepared;
+  const source = context.createMediaStreamSource(stream);
+  const processor = context.createScriptProcessor(2048, 1, 1);
+  const muted = context.createGain();
+  muted.gain.value = 0;
+  const parts = [];
+  const recorder = {
+    state: 'inactive',
+    mimeType: 'audio/wav',
+    start() {
+      source.connect(processor);
+      processor.connect(muted);
+      muted.connect(context.destination);
+      recorder.state = 'recording';
+    },
+    stop() {
+      if (recorder.state !== 'recording') return;
+      recorder.state = 'inactive';
+      processor.onaudioprocess = null;
+      source.disconnect(); processor.disconnect(); muted.disconnect();
+      const data = encodePcmWave(parts, context.sampleRate);
+      closePhoneAudio(prepared);
+      queueMicrotask(() => {
+        recorder.ondataavailable?.({ data });
+        recorder.onstop?.();
+      });
+    }
+  };
+  processor.onaudioprocess = ({ inputBuffer }) => {
+    if (recorder.state === 'recording') parts.push(new Float32Array(inputBuffer.getChannelData(0)));
+  };
+  return recorder;
+}
+
+async function createInterviewRecorder(stream, prepared) {
+  if (prepared) {
+    let timer;
+    try {
+      const ready = await Promise.race([
+        prepared.ready,
+        new Promise(resolve => { timer = setTimeout(() => resolve(false), 1200); })
+      ]);
+      if (ready) return phonePcmRecorder(prepared, stream);
+    } catch {}
+    finally { clearTimeout(timer); }
+    closePhoneAudio(prepared);
+  }
+  if (!window.MediaRecorder) throw new Error('此浏览器无法录音。可以先用录音 App 保存，再用「已有录音」导入。');
+  return new MediaRecorder(stream);
+}
+
+function recordingExtension(mime) {
+  if (mime.includes('wav')) return 'wav';
+  if (mime.includes('mp4')) return 'm4a';
+  if (mime.includes('ogg')) return 'ogg';
+  return 'webm';
+}
+
+function stopAndFinalize(session, finish) {
+  session.finalizeTimer = setTimeout(finish, 2000);
+  try {
+    if (session.recorder.state !== 'inactive') session.recorder.stop();
+  } catch {
+    finish();
+  }
+}
+
 function updateClock(session) {
   const seconds = Math.floor((performance.now() - session.started) / 1000);
   clock.textContent = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
@@ -137,6 +250,7 @@ function updateClock(session) {
 
 function release(session) {
   clearInterval(session.timer);
+  clearTimeout(session.finalizeTimer);
   session.stream.getTracks().forEach(track => track.stop());
 }
 
@@ -146,10 +260,13 @@ function stopRecording(session) {
   stop.disabled = true;
   updateClock(session);
   clearInterval(session.timer);
-  if (session.recorder.state !== 'inactive') session.recorder.stop();
+  status.textContent = '正在保存录音…';
+  stopAndFinalize(session, () => finish(session));
 }
 
 function finish(session) {
+  if (session.finished) return;
+  session.finished = true;
   release(session);
   current = undefined;
   updateRecommendation();
@@ -158,13 +275,13 @@ function finish(session) {
   const blob = new Blob(session.chunks, { type: session.recorder.mimeType || session.chunks[0]?.type || 'audio/webm' });
   if (!blob.size) {
     questionFile.disabled = false;
-    status.textContent = '没有录到音频，请检查麦克风或共享音频设置。';
+    status.textContent = '这次录音没有保存出音频。请重录，或导入已有录音。';
     return;
   }
   if (audioUrl) URL.revokeObjectURL(audioUrl);
   audioUrl = URL.createObjectURL(blob);
   audio.src = download.href = audioUrl;
-  download.download = 'AI-面试提问.' + (blob.type.includes('mp4') ? 'm4a' : 'webm');
+  download.download = 'AI-面试提问.' + recordingExtension(blob.type);
   playback.hidden = false;
   status.textContent = '录音已结束，可以回听或下载。';
   questionFile.disabled = false;
@@ -176,6 +293,7 @@ start.onclick = async () => {
   setBusy(true);
   questionFile.disabled = true;
   const useMic = questionSource.value === 'mic';
+  const phoneAudio = useMic ? preparePhoneAudio() : null;
   status.textContent = useMic ? '正在请求麦克风权限。' : '请选择面试标签页，并启用「同时共享标签页音频」。';
   let stream;
   try {
@@ -194,7 +312,7 @@ start.onclick = async () => {
     if (!track || (!useMic && video?.getSettings().displaySurface !== 'browser')) {
       throw new Error(useMic ? '找不到可用的麦克风。' : '请选择「Chrome 标签页」，并勾选「同时共享标签页音频」。');
     }
-    const recorder = new MediaRecorder(useMic ? stream : new MediaStream([track]));
+    const recorder = await createInterviewRecorder(useMic ? stream : new MediaStream([track]), phoneAudio);
     const session = { stream, recorder, chunks: [], started: performance.now() };
     recorder.ondataavailable = event => {
       if (event.data.size) session.chunks.push(event.data);
@@ -203,7 +321,7 @@ start.onclick = async () => {
     for (const mediaTrack of stream.getTracks()) {
       mediaTrack.addEventListener('ended', () => stopRecording(session), { once: true });
     }
-    recorder.start(1000);
+    recorder.start();
     current = session;
     if (audioUrl) {
       audio.pause();
@@ -223,6 +341,7 @@ start.onclick = async () => {
     session.timer = setInterval(() => updateClock(session), 250);
     status.textContent = useMic ? '正在用麦克风录制提问。' : '正在录制所选标签页的声音。';
   } catch (error) {
+    closePhoneAudio(phoneAudio);
     stream?.getTracks().forEach(track => track.stop());
     setBusy(false);
     questionFile.disabled = false;
@@ -249,9 +368,8 @@ byId('copy').onclick = async () => {
   }
 };
 setBusy(false);
-if (!(navigator.mediaDevices?.getDisplayMedia || navigator.mediaDevices?.getUserMedia) || !window.MediaRecorder) {
-  start.disabled = true;
-  status.textContent = '请把这个文件下载后，用桌面版 Google Chrome 打开。';
+if (!canRecordMic && !canRecordTab) {
+  status.textContent = '此浏览器不能直接录音。请用 Safari 或 Chrome 打开在线版，或导入已有录音。';
 }
 const answerStart = byId('answerStart'), answerStop = byId('answerStop');
 const answerStatus = byId('answerStatus'), answerTime = byId('answerTime');
@@ -265,29 +383,35 @@ function showAnswerTime(session) {
 }
 
 function endAnswer() {
-  if (answerSession?.recorder.state === 'recording') {
-    showAnswerTime(answerSession);
+  const session = answerSession;
+  if (session && !session.stopping) {
+    session.stopping = true;
+    showAnswerTime(session);
     answerStop.disabled = true;
-    answerSession.recorder.stop();
+    answerStatus.textContent = '正在保存回答…';
+    stopAndFinalize(session, session.recorder.onstop);
   }
 }
 
 answerStart.onclick = async () => {
   answerStart.disabled = true;
+  const phoneAudio = preparePhoneAudio();
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const recorder = new MediaRecorder(stream);
+    const recorder = await createInterviewRecorder(stream, phoneAudio);
     const session = { recorder, stream, chunks: [], started: performance.now(),
       question: question.value.trim(), autoTranscribe: replyTranscription.checked, locale: replyLanguage.value };
     recorder.ondataavailable = ({ data }) => { if (data.size) session.chunks.push(data); };
     recorder.onstop = () => {
+      if (session.finished) return;
+      session.finished = true;
       release(session);
       answerSession = undefined;
       answerStart.disabled = false;
       answerStop.disabled = true;
       refreshReview();
-      const blob = new Blob(session.chunks, { type: recorder.mimeType });
+      const blob = new Blob(session.chunks, { type: recorder.mimeType || session.chunks[0]?.type || 'audio/webm' });
       if (!blob.size) {
         answerStatus.textContent = '没有录到回答，可以重新录制。';
         return;
@@ -295,13 +419,13 @@ answerStart.onclick = async () => {
       if (answerUrl) URL.revokeObjectURL(answerUrl);
       answerUrl = URL.createObjectURL(blob);
       answerAudio.src = answerDownload.href = answerUrl;
-      answerDownload.download = '我的面试回答.' + (blob.type.includes('mp4') ? 'm4a' : 'webm');
+      answerDownload.download = '我的面试回答.' + recordingExtension(blob.type);
       answerPlayback.hidden = false;
       answerStatus.textContent = '回答录音已完成。';
       if (session.autoTranscribe) void transcribeRecordedReply(session, blob);
     };
     stream.getAudioTracks().forEach(track => track.addEventListener('ended', endAnswer, { once: true }));
-    recorder.start(1000);
+    recorder.start();
     answerSession = lastAnswerAttempt = session;
     if (session.autoTranscribe) reply.value = '';
     reviewInputChanged();
@@ -311,6 +435,7 @@ answerStart.onclick = async () => {
     session.timer = setInterval(() => showAnswerTime(session), 250);
     answerStatus.textContent = '正在用麦克风录制回答。';
   } catch {
+    closePhoneAudio(phoneAudio);
     stream?.getTracks().forEach(track => track.stop());
     answerStart.disabled = false;
     answerStatus.textContent = '无法使用麦克风。请检查浏览器的麦克风权限后重试。';
@@ -1119,20 +1244,72 @@ function getSpeechWorker() {
   return speechWorker;
 }
 
-async function transcribeAudio(blob, locale, onProgress) {
-  const OfflineContext = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-  if (!OfflineContext || !window.Worker) throw new Error('此浏览器暂不支持录音转写。请用新版 Safari 或 Chrome 打开在线版。');
-  onProgress('正在读取录音…');
-  let decoded;
-  try {
-    decoded = await new OfflineContext(1, 1, 16000).decodeAudioData(await blob.arrayBuffer());
-  } catch {
-    throw new Error('无法读取这个音频格式。可以重新录音，或选择 WAV、M4A、MP3 或 WebM 文件。');
+function readPcmWave(buffer) {
+  if (buffer.byteLength < 44) return null;
+  const view = new DataView(buffer);
+  const riff = 0x52494646, wave = 0x57415645, fmt = 0x666d7420, data = 0x64617461;
+  if (view.getUint32(0) !== riff || view.getUint32(8) !== wave) return null;
+  let format, audio;
+  for (let i = 12; i + 8 <= buffer.byteLength;) {
+    const size = view.getUint32(i + 4, true);
+    const offset = i + 8;
+    if (offset + size > buffer.byteLength) return null;
+    const tag = view.getUint32(i);
+    if (tag === fmt && size >= 16) {
+      format = {
+        codec: view.getUint16(offset, true), channels: view.getUint16(offset + 2, true),
+        rate: view.getUint32(offset + 4, true), bits: view.getUint16(offset + 14, true)
+      };
+    }
+    if (tag === data) audio = { offset, size };
+    if (format && audio) break;
+    i = offset + size + (size % 2);
   }
+  if (!format || !audio || format.codec !== 1 || format.bits !== 16 || !format.channels || !format.rate) return null;
+  const frames = Math.floor(audio.size / (format.channels * 2));
+  if (!frames) return new Float32Array(0);
+  const output = new Float32Array(Math.floor(frames * 16000 / format.rate));
+  const ratio = format.rate / 16000;
+  const at = frame => {
+    let sum = 0;
+    for (let channel = 0; channel < format.channels; channel++) {
+      sum += view.getInt16(audio.offset + 2 * (frame * format.channels + channel), true);
+    }
+    return sum / (32768 * format.channels);
+  };
+  for (let i = 0; i < output.length; i++) {
+    const first = Math.floor(i * ratio);
+    const last = Math.min(frames, Math.max(first + 1, Math.floor((i + 1) * ratio)));
+    let sum = 0;
+    for (let frame = first; frame < last; frame++) sum += at(frame);
+    output[i] = sum / (last - first);
+  }
+  return output;
+}
+
+async function decodeInterviewAudio(blob) {
+  const bytes = await blob.arrayBuffer();
+  const pcm = readPcmWave(bytes);
+  if (pcm) return pcm;
+  const OfflineContext = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (!OfflineContext) throw new Error('音频解码不可用。');
+  const decoded = await new OfflineContext(1, 1, 16000).decodeAudioData(bytes);
   const samples = new Float32Array(decoded.length);
   for (let channel = 0; channel < decoded.numberOfChannels; channel++) {
     const values = decoded.getChannelData(channel);
     for (let i = 0; i < samples.length; i++) samples[i] += values[i] / decoded.numberOfChannels;
+  }
+  return samples;
+}
+
+async function transcribeAudio(blob, locale, onProgress) {
+  if (!window.Worker) throw new Error('此浏览器暂不支持录音转写。请用新版 Safari 或 Chrome 打开在线版。');
+  onProgress('正在读取音频…');
+  let samples;
+  try {
+    samples = await decodeInterviewAudio(blob);
+  } catch {
+    throw new Error('无法读取这个音频格式。可以重新录音，或导入 WAV、M4A、MP3 或 WebM 文件。');
   }
   let peak = 0;
   for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
