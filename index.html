@@ -17,23 +17,25 @@
 <p id="deviceHelp" class="hint" hidden></p>
 <nav class="row" aria-label="排练流程"><a href="#practice">练习</a><a href="#recommendationPanel">推荐答案</a><a href="#answerReview">回答分析</a><a href="#knowledge">知识库</a></nav>
 <section class="practice-card" id="practice" aria-labelledby="question-title"><h2 id="question-title">1. 录下面试官的问题</h2>
-<p>开启转写并录下面试官的问题，或直接输入题目。确认题目后，点「生成推荐答案」。</p>
+<p>录下面试官的问题。停止后，排练室会转成文字、搜索题库，并展示最匹配的参考答案。</p>
 <label for="questionSource">提问音源</label>
 <select id="questionSource"><option id="tabSource" value="tab">其他 Chrome 标签页</option><option id="micSource" value="mic">麦克风（身边的面试官）</option></select>
-<label><input type="checkbox" id="transcribe"> 开启转写</label>
-<select id="language" aria-label="转写语言"><option value="en-US">English</option><option value="zh-CN">中文</option></select>
-<p class="hint">录音仅在本页处理。开启转写后，Chrome 的语音识别服务可能在云端处理所选音源的声音。</p>
+<label for="language">提问转写语言</label>
+<select id="language"><option value="en-US">English</option><option value="zh-CN">中文</option><option value="auto">自动检测</option></select>
+<p class="hint">首次转写需要联网下载语音模型。音频在当前浏览器处理。</p>
 <div class="row">
 <button id="start">开始录题</button><button id="stop" disabled>停止录音</button><span id="clock" aria-label="录音时长">0:00</span>
 </div>
 <p id="status" role="status"></p>
+<div class="row"><label>已有录音 <input id="questionAudioFile" type="file" accept="audio/*,.webm,.m4a"></label>
+<button id="retryQuestionTranscription" type="button" hidden>重新转写</button></div>
 <section id="playback" hidden aria-label="录音回放"><audio id="audio" controls></audio><div class="row"><a id="download" class="download" download>下载录音</a></div></section>
 <label for="practiceBank">面试学习题库</label>
 <p class="hint">选题后可以先口述，再看澄清问题、完整示范和资料出处。美国大厂专题为官方资料启发的模拟题。</p>
 <div class="row"><select id="practiceBank" disabled><option value="">选择一道面试题</option></select><button id="usePracticeQuestion" type="button" disabled>用这道题练习</button></div>
 <label for="question">练习题目</label>
 <textarea id="question" rows="4" enterkeyhint="done" placeholder="录音转写会显示在这里，也可以直接输入或修正"></textarea>
-<div class="row"><button id="generateAnswer" type="button" disabled>生成推荐答案</button><button id="stopGeneration" type="button" hidden>停止生成</button><button id="copy">复制题目</button></div>
+<div class="row"><button id="searchStandardAnswer" type="button">搜索标准答案</button><button id="generateAnswer" type="button" disabled>生成推荐答案</button><button id="stopGeneration" type="button" hidden>停止生成</button><button id="copy">复制题目</button></div>
 <p id="speechStatus" class="hint" role="status"></p>
 </section>
 <section class="practice-card" id="recommendationPanel" aria-labelledby="review-title">
@@ -45,7 +47,7 @@
   <textarea id="promptText" aria-label="可复制的题目和资料" readonly hidden></textarea>
   <p class="hint" id="recommendationStatus" role="status"></p>
   <details id="recommendation" hidden>
-    <summary>查看题库参考答案</summary>
+    <summary>查看题库标准答案</summary>
     <div id="referenceClarifications" hidden><h3>可以先问面试官</h3><ul id="referenceClarificationList"></ul></div>
     <p class="hint" id="matchedQuestion"></p>
     <h3>一句话版本</h3><div id="recommendationShort" class="answer-text"></div>
@@ -59,8 +61,8 @@
   <h2 id="answer-title">3. 录下你的回答</h2>
   <p class="hint">用麦克风录音，或在下方粘贴你的回答。开启转写后，停止录音时会自动尝试分析。</p>
   <label><input id="transcribeAnswer" type="checkbox"> 转写回答并在结束后分析</label>
-  <select id="answerLanguage" aria-label="回答转写语言"><option value="en-US">English</option><option value="zh-CN">中文</option></select>
-  <p class="hint" id="answerTranscriptionStatus" role="status">开启转写后，Chrome 的语音识别服务可能在云端处理麦克风音频。</p>
+  <select id="answerLanguage" aria-label="回答转写语言"><option value="en-US">English</option><option value="zh-CN">中文</option><option value="auto">自动检测</option></select>
+  <p class="hint" id="answerTranscriptionStatus" role="status">开启后，结束录音时会在浏览器里转写，再尝试分析。</p>
   <div class="row"><button id="answerStart" type="button">开始回答</button><button id="answerStop" type="button" disabled>结束回答</button><output id="answerTime" aria-label="作答时长">0:00</output></div>
   <p id="answerStatus" role="status"></p>
   <div id="answerPlayback" hidden><audio id="answerAudio" controls></audio><div class="row"><a class="download" id="answerDownload" download>下载回答</a></div></div>
@@ -95,11 +97,11 @@
 const byId = id => document.getElementById(id);
 const start = byId('start'), stop = byId('stop');
 const status = byId('status'), clock = byId('clock');
-const transcribe = byId('transcribe'), language = byId('language');
+const language = byId('language');
 const questionSource = byId('questionSource');
 const question = byId('question'), speechStatus = byId('speechStatus');
 const playback = byId('playback'), audio = byId('audio'), download = byId('download');
-const chromeVersion = Number(navigator.userAgent.match(/Chrome\/(\d+)/)?.[1]);
+
 const mobileMode = document.documentElement.dataset.mode === 'mobile' ||
   new URLSearchParams(window.location.search).get('mode') === 'mobile' ||
   /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
@@ -113,18 +115,15 @@ questionSource.value = canRecordTab ? 'tab' : 'mic';
 if (!canRecordTab) {
   deviceHelp.hidden = false;
   deviceHelp.textContent = canRecordMic
-    ? '此设备使用麦克风录音。可以选题、手动输入，或用手机键盘的听写功能填入题目和回答。'
+    ? '此设备使用麦克风录音。停录后会自动转写并搜索题库。'
     : '此页面可以选题和填写回答。要录音，请用 Safari 或 Chrome 打开 HTTPS 网页，并允许麦克风。';
 }
-const Recognition = !mobileMode && chromeVersion >= 135 &&
-  (window.SpeechRecognition || window.webkitSpeechRecognition);
-let current, lastCompleted, audioUrl;
+let current, audioUrl;
 
 function setBusy(busy) {
   start.disabled = busy || !(canRecordMic || canRecordTab);
   questionSource.disabled = busy || !(canRecordMic && canRecordTab);
-  transcribe.disabled = busy || !Recognition;
-  language.disabled = busy || !Recognition;
+  language.disabled = busy;
 }
 
 function updateClock(session) {
@@ -137,61 +136,25 @@ function release(session) {
   session.stream.getTracks().forEach(track => track.stop());
 }
 
-function beginTranscription(session, track) {
-  const recognition = new Recognition();
-  recognition.lang = language.value;
-  recognition.continuous = true;
-  recognition.interimResults = false;
-  recognition.onresult = event => {
-    if (current !== session && session !== lastCompleted) return;
-    const parts = [];
-    for (let i = event.resultIndex; i < event.results.length; i++) {
-      if (event.results[i].isFinal) parts.push(event.results[i][0].transcript.trim());
-    }
-    if (parts.length) {
-      question.value = [question.value.trim(), ...parts].filter(Boolean).join(' ');
-      if (session.stopping || lastCompleted === session) updateRecommendation();
-    }
-  };
-  recognition.onerror = () => {
-    if (current === session || lastCompleted === session) {
-      speechStatus.textContent = '语音转写未完成，仍可回听录音并手动填写题目。';
-    }
-  };
-  try {
-    recognition.start(track);
-    session.recognition = recognition;
-    speechStatus.textContent = '正在转写提问音频。';
-    recognition.onend = () => {
-      if ((current === session || lastCompleted === session) && speechStatus.textContent === '正在转写提问音频。') {
-        speechStatus.textContent = '转写已结束，可修改题目以重新匹配。';
-      }
-    };
-  } catch {
-    speechStatus.textContent = '此 Chrome 版本无法转写标签页音频，仍可录音和回听。';
-  }
-}
-
 function stopRecording(session) {
   if (current !== session || session.stopping) return;
   session.stopping = true;
   stop.disabled = true;
   updateClock(session);
   clearInterval(session.timer);
-  try { session.recognition?.stop(); } catch {}
   if (session.recorder.state !== 'inactive') session.recorder.stop();
 }
 
 function finish(session) {
   release(session);
-  lastCompleted = session;
   current = undefined;
   updateRecommendation();
   stop.disabled = true;
   setBusy(false);
   const blob = new Blob(session.chunks, { type: session.recorder.mimeType || session.chunks[0]?.type || 'audio/webm' });
   if (!blob.size) {
-    status.textContent = '没有录到音频，请重新选择标签页并确认共享音频。';
+    questionFile.disabled = false;
+    status.textContent = '没有录到音频，请检查麦克风或共享音频设置。';
     return;
   }
   if (audioUrl) URL.revokeObjectURL(audioUrl);
@@ -199,14 +162,15 @@ function finish(session) {
   audio.src = download.href = audioUrl;
   download.download = 'AI-面试提问.' + (blob.type.includes('mp4') ? 'm4a' : 'webm');
   playback.hidden = false;
-  status.textContent = session.shouldTranscribe
-    ? '录音已结束，可以回听或下载。'
-    : '录音已结束。可手动填入题目以匹配答案，或在下一次录音前开启转写。';
+  status.textContent = '录音已结束，可以回听或下载。';
+  questionFile.disabled = false;
+  void transcribeQuestion(blob);
 }
 
 start.onclick = async () => {
   if (start.disabled) return;
   setBusy(true);
+  questionFile.disabled = true;
   const useMic = questionSource.value === 'mic';
   status.textContent = useMic ? '正在请求麦克风权限。' : '请选择面试标签页，并启用「同时共享标签页音频」。';
   let stream;
@@ -227,7 +191,7 @@ start.onclick = async () => {
       throw new Error(useMic ? '找不到可用的麦克风。' : '请选择「Chrome 标签页」，并勾选「同时共享标签页音频」。');
     }
     const recorder = new MediaRecorder(useMic ? stream : new MediaStream([track]));
-    const session = { stream, recorder, chunks: [], started: performance.now(), shouldTranscribe: transcribe.checked && Boolean(Recognition) };
+    const session = { stream, recorder, chunks: [], started: performance.now() };
     recorder.ondataavailable = event => {
       if (event.data.size) session.chunks.push(event.data);
     };
@@ -237,7 +201,6 @@ start.onclick = async () => {
     }
     recorder.start(1000);
     current = session;
-    lastCompleted = undefined;
     if (audioUrl) {
       audio.pause();
       audio.removeAttribute('src');
@@ -246,6 +209,8 @@ start.onclick = async () => {
       audioUrl = undefined;
       playback.hidden = true;
     }
+    questionAudio = undefined;
+    retryQuestion.hidden = true;
     question.value = '';
     updateRecommendation();
     speechStatus.textContent = '';
@@ -253,10 +218,10 @@ start.onclick = async () => {
     updateClock(session);
     session.timer = setInterval(() => updateClock(session), 250);
     status.textContent = useMic ? '正在用麦克风录制提问。' : '正在录制所选标签页的声音。';
-    if (session.shouldTranscribe) beginTranscription(session, track);
   } catch (error) {
     stream?.getTracks().forEach(track => track.stop());
     setBusy(false);
+    questionFile.disabled = false;
     status.textContent = error.name === 'NotAllowedError' || error.name === 'AbortError'
       ? useMic ? '麦克风未授权，请检查浏览器的网站权限后重试。' : '共享未开始。准备好后可以重新选择标签页。'
       : error.name === 'NotReadableError'
@@ -280,8 +245,10 @@ byId('copy').onclick = async () => {
   }
 };
 setBusy(false);
-if (!Recognition) speechStatus.textContent = '此浏览器不支持网页内音轨转写。可以用键盘听写或手动输入题目。';
-if (!canRecordMic && !canRecordTab) status.textContent = '当前浏览器无法录音，仍可选题和填写回答。';
+if (!(navigator.mediaDevices?.getDisplayMedia || navigator.mediaDevices?.getUserMedia) || !window.MediaRecorder) {
+  start.disabled = true;
+  status.textContent = '请把这个文件下载后，用桌面版 Google Chrome 打开。';
+}
 const answerStart = byId('answerStart'), answerStop = byId('answerStop');
 const answerStatus = byId('answerStatus'), answerTime = byId('answerTime');
 const answerAudio = byId('answerAudio'), answerPlayback = byId('answerPlayback');
@@ -297,7 +264,6 @@ function endAnswer() {
   if (answerSession?.recorder.state === 'recording') {
     showAnswerTime(answerSession);
     answerStop.disabled = true;
-    try { answerSession.recognizer?.stop(); } catch {}
     answerSession.recorder.stop();
   }
 }
@@ -309,16 +275,14 @@ answerStart.onclick = async () => {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     const recorder = new MediaRecorder(stream);
     const session = { recorder, stream, chunks: [], started: performance.now(),
-      question: question.value.trim(), finalText: '', lastDisplayed: '' };
+      question: question.value.trim(), autoTranscribe: replyTranscription.checked, locale: replyLanguage.value };
     recorder.ondataavailable = ({ data }) => { if (data.size) session.chunks.push(data); };
     recorder.onstop = () => {
       release(session);
       answerSession = undefined;
       answerStart.disabled = false;
       answerStop.disabled = true;
-      session.recordingFinished = true;
       refreshReview();
-      analyzeWhenReady(session);
       const blob = new Blob(session.chunks, { type: recorder.mimeType });
       if (!blob.size) {
         answerStatus.textContent = '没有录到回答，可以重新录制。';
@@ -330,14 +294,12 @@ answerStart.onclick = async () => {
       answerDownload.download = '我的面试回答.' + (blob.type.includes('mp4') ? 'm4a' : 'webm');
       answerPlayback.hidden = false;
       answerStatus.textContent = '回答录音已完成。';
+      if (session.autoTranscribe) void transcribeRecordedReply(session, blob);
     };
     stream.getAudioTracks().forEach(track => track.addEventListener('ended', endAnswer, { once: true }));
     recorder.start(1000);
     answerSession = lastAnswerAttempt = session;
-    if (replyTranscription.checked && Recognition) {
-      reply.value = '';
-      startAnswerRecognition(session);
-    }
+    if (session.autoTranscribe) reply.value = '';
     reviewInputChanged();
     answerAudio.pause();
     answerStop.disabled = false;
@@ -478,6 +440,7 @@ const usePracticeQuestion = byId('usePracticeQuestion');
 const recommendation = byId('recommendation');
 const recommendationStatus = byId('recommendationStatus');
 let practiceQuestions = [];
+let practiceLoading = true, expandWhenLoaded = false;
 const topicAliases = [
   ['两个业务指标', '业务指标相关', 'business metrics', 'copilot usage'],
   ['cause and effect relationship', 'move together', '为什么相关不能证明因果'],
@@ -520,14 +483,19 @@ function findPracticeAnswer(text) {
   return { row: best.row, exact: false };
 }
 
-function updateRecommendation() {
+function updateRecommendation({ expand = false } = {}) {
   refreshGeneration();
   reviewInputChanged();
   const value = question.value.trim();
+  if (practiceLoading && expand) expandWhenLoaded = true;
   const match = value && findPracticeAnswer(value);
   recommendation.hidden = !match;
-  recommendation.open = false;
+  recommendation.open = Boolean(expand && match);
   if (!match) {
+    if (value && practiceLoading) {
+      recommendationStatus.textContent = '正在读取题库…';
+      return;
+    }
     recommendationStatus.textContent = value
       ? '题库里没有找到相近原题，仍可生成新答案。'
       : '输入题目后，这里也会显示相关的题库参考。';
@@ -546,15 +514,19 @@ function updateRecommendation() {
   followup.hidden = !row.followup;
   followup.textContent = row.followup ? '面试官可能追问 · ' + row.followup : '';
   byId('referenceSources').replaceChildren(...(row.sources?.length ? [sourceLinks(row.sources)] : []));
-  if (search.value.trim() !== value) {
-    search.value = value;
-    resultLimit = 12;
-    renderKnowledge();
-  }
+  return match;
+}
+
+function searchForStandardAnswer() {
+  search.value = question.value.trim();
+  resultLimit = 12;
+  renderKnowledge();
+  return updateRecommendation({ expand: true });
 }
 
 Promise.resolve().then(() => JSON.parse(byId('data-practice-questions').textContent)).then(rows => {
   practiceQuestions = rows;
+  practiceLoading = false;
   const groups = new Map();
   rows.forEach((row, index) => {
     const group = row.company ? '美国大厂 · 面试学习'
@@ -574,8 +546,9 @@ Promise.resolve().then(() => JSON.parse(byId('data-practice-questions').textCont
     if (groups.has(group)) bank.append(groups.get(group));
   }
   bank.disabled = false;
-  updateRecommendation();
+  updateRecommendation({ expand: expandWhenLoaded });
 }).catch(() => {
+  practiceLoading = false;
   recommendationStatus.textContent = '题库暂时无法加载，仍可手动输入题目和录音。';
 });
 
@@ -584,7 +557,7 @@ usePracticeQuestion.onclick = () => {
   const selected = practiceQuestions[Number(bank.value)];
   if (!selected || current) return;
   question.value = selected.question;
-  updateRecommendation();
+  searchForStandardAnswer();
   question.focus();
 };
 question.addEventListener('input', updateRecommendation);
@@ -774,12 +747,6 @@ const reviewCopy = byId('copyReviewPrompt');
 const reviewPromptText = byId('reviewPromptText');
 let reviewRun;
 
-if (!Recognition) {
-  replyTranscription.disabled = true;
-  replyLanguage.disabled = true;
-  byId('answerTranscriptionStatus').textContent = '此浏览器不支持网页内音轨转写，可以用键盘听写或手动填写回答。';
-}
-
 function refreshReview() {
   if (reviewRun && (reviewRun.question !== question.value.trim() || reviewRun.reply !== reply.value.trim())) {
     reviewRun.controller.abort();
@@ -795,50 +762,22 @@ function reviewInputChanged() {
   refreshReview();
 }
 
-function analyzeWhenReady(session) {
-  if (!session.recordingFinished || !session.transcriptionFinished || !session.finalText || session.failed) return;
-  if (session !== lastAnswerAttempt) return;
-  if (normalizeQuestion(session.question) !== normalizeQuestion(question.value)) return;
-  void analyzeReply();
-}
-
-function startAnswerRecognition(session) {
+async function transcribeRecordedReply(session, blob) {
   const note = byId('answerTranscriptionStatus');
-  const recognizer = new Recognition();
-  recognizer.lang = replyLanguage.value;
-  recognizer.continuous = true;
-  recognizer.interimResults = false;
-  recognizer.onresult = event => {
-    if (session !== lastAnswerAttempt) return;
-    for (let index = event.resultIndex; index < event.results.length; index++) {
-      if (event.results[index].isFinal) {
-        session.finalText = [session.finalText, event.results[index][0].transcript.trim()].filter(Boolean).join(' ');
-      }
-    }
-    if (reply.value === session.lastDisplayed) {
-      reply.value = session.finalText;
-      session.lastDisplayed = reply.value;
-      reviewInputChanged();
-    }
-  };
-  recognizer.onerror = () => {
-    if (session !== lastAnswerAttempt) return;
-    session.failed = true;
-    note.textContent = '转写中断，可以检查已有文字，或手动填写后分析。';
-  };
-  recognizer.onend = () => {
-    session.transcriptionFinished = true;
-    if (session !== lastAnswerAttempt || session.failed) return;
-    note.textContent = session.finalText ? '已转写，回答区下方会显示分析。' : '未识别到语音，可以手动填写回答。';
-    analyzeWhenReady(session);
-  };
+  const initial = reply.value;
   try {
-    recognizer.start(session.stream.getAudioTracks()[0]);
-    session.recognizer = recognizer;
-    note.textContent = '正在转写回答…';
-  } catch {
-    session.failed = true;
-    note.textContent = '转写无法启动，可以手动填写后分析。';
+    const text = await transcribeAudio(blob, session.locale, value => {
+      if (session === lastAnswerAttempt) note.textContent = value;
+    });
+    if (session !== lastAnswerAttempt || reply.value !== initial) return;
+    if (!text) throw new Error('没有识别到回答，可手动填写。');
+    reply.value = text;
+    reviewInputChanged();
+    note.textContent = '回答已转写。';
+    if (window.LanguageModel && normalizeQuestion(session.question) === normalizeQuestion(question.value)) void analyzeReply();
+    else if (!window.LanguageModel) note.textContent = '回答已转写。可在下方复制复盘请求。';
+  } catch (error) {
+    if (session === lastAnswerAttempt) note.textContent = error.message;
   }
 }
 
@@ -929,10 +868,163 @@ reviewCopy.onclick = async () => {
 if (!window.LanguageModel) {
   generateButton.textContent = '复制答题请求';
   reviewButton.textContent = '复制复盘请求';
-  generationStatus.textContent = '此浏览器没有内置 AI。题库参考答案可以直接看，也可以复制题目和资料到你常用的 AI。';
+  generationStatus.textContent = '题库标准答案会自动展示。若要生成新答案，可复制题目和资料到你常用的 AI。';
 }
 refreshReview();
 
 refreshGeneration();
+const speechWorkerCode = `
+import { env, pipeline } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1";
+env.allowLocalModels = false;
+env.useBrowserCache = true;
+env.backends.onnx.wasm.numThreads = 1;
+let engine;
+let queue = Promise.resolve();
+
+self.onmessage = ({ data }) => {
+  queue = queue.then(async () => {
+    const { id, samples, language } = data;
+    const send = (type, value) => self.postMessage({ id, type, value });
+    try {
+      if (!engine) {
+        send("progress", "首次使用，正在下载语音模型…");
+        engine = await pipeline("automatic-speech-recognition", "onnx-community/whisper-tiny", {
+          device: "wasm", dtype: "q8",
+          progress_callback: event => {
+            if (event.status === "progress" && event.total && event.file?.endsWith(".onnx")) {
+              send("progress", "正在下载语音模型 " + Math.round(100 * event.loaded / event.total) + "%");
+            }
+          }
+        });
+      }
+      send("progress", "正在转写录音…");
+      const result = await engine(samples, {
+        task: "transcribe", ...(language ? { language } : {}),
+        chunk_length_s: 25, stride_length_s: 4
+      });
+      send("done", result.text.trim());
+    } catch (error) {
+      send("error", error.message || "语音转写失败");
+    }
+  });
+};
+`;
+
+const speechJobs = new Map();
+let speechWorker, speechJobId = 0;
+function resetSpeechWorker(message) {
+  speechWorker?.terminate();
+  speechWorker = undefined;
+  for (const job of speechJobs.values()) {
+    clearTimeout(job.timeout);
+    job.reject(new Error(message));
+  }
+  speechJobs.clear();
+}
+
+function getSpeechWorker() {
+  if (speechWorker) return speechWorker;
+  const url = URL.createObjectURL(new Blob([speechWorkerCode], { type: 'text/javascript' }));
+  try {
+    speechWorker = new Worker(url, { type: 'module', name: 'interview-transcription' });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  speechWorker.onerror = () => resetSpeechWorker('无法载入语音转写组件。请检查网络，或换用新版 Safari / Chrome。');
+  speechWorker.onmessage = ({ data }) => {
+    const job = speechJobs.get(data.id);
+    if (!job) return;
+    if (data.type === 'progress') {
+      job.onProgress(data.value);
+      return;
+    }
+    clearTimeout(job.timeout);
+    speechJobs.delete(data.id);
+    if (data.type === 'done') job.resolve(data.value);
+    else job.reject(new Error('语音模型未能完成转写。请确认网络与转写语言后重试。'));
+  };
+  return speechWorker;
+}
+
+async function transcribeAudio(blob, locale, onProgress) {
+  const OfflineContext = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (!OfflineContext || !window.Worker) throw new Error('此浏览器暂不支持录音转写。请用新版 Safari 或 Chrome 打开在线版。');
+  onProgress('正在读取录音…');
+  let decoded;
+  try {
+    decoded = await new OfflineContext(1, 1, 16000).decodeAudioData(await blob.arrayBuffer());
+  } catch {
+    throw new Error('无法读取这个音频格式。可以重新录音，或选择 WAV、M4A、MP3 或 WebM 文件。');
+  }
+  const samples = new Float32Array(decoded.length);
+  for (let channel = 0; channel < decoded.numberOfChannels; channel++) {
+    const values = decoded.getChannelData(channel);
+    for (let i = 0; i < samples.length; i++) samples[i] += values[i] / decoded.numberOfChannels;
+  }
+  let peak = 0;
+  for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
+  if (samples.length < 3200 || peak < 0.0005) throw new Error('录音太短或几乎没有声音。请检查音源后再试。');
+
+  const worker = getSpeechWorker();
+  const id = ++speechJobId;
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => resetSpeechWorker('语音转写超时。请缩短录音或检查网络后重试。'), 240000);
+    speechJobs.set(id, { resolve, reject, onProgress, timeout });
+    try {
+      worker.postMessage({ id, samples, language: locale === 'auto' ? '' : locale.slice(0, 2) }, [samples.buffer]);
+    } catch (error) {
+      clearTimeout(timeout);
+      speechJobs.delete(id);
+      reject(error);
+    }
+  });
+}
+
+const retryQuestion = byId('retryQuestionTranscription');
+const questionFile = byId('questionAudioFile');
+let questionAudio, transcribingQuestion = false;
+
+async function transcribeQuestion(blob) {
+  if (current || transcribingQuestion) return;
+  questionAudio = blob;
+  transcribingQuestion = true;
+  const initialQuestion = question.value;
+  setBusy(true);
+  retryQuestion.hidden = true;
+  questionFile.disabled = true;
+  try {
+    const text = await transcribeAudio(blob, language.value, value => { speechStatus.textContent = value; });
+    if (!text) throw new Error('没有识别到完整提问。请重录或手动输入。');
+    if (question.value !== initialQuestion) {
+      speechStatus.textContent = '转写已完成，题目框保留了你刚输入的文字。需要时可重新转写。';
+      return;
+    }
+    question.value = text;
+    const matched = searchForStandardAnswer();
+    speechStatus.textContent = matched ? '转写完成，已在下方显示参考答案。' : '转写完成，已自动搜索题库和知识库。';
+  } catch (error) {
+    speechStatus.textContent = error.message || '转写失败，可重新转写或手动输入。';
+  } finally {
+    transcribingQuestion = false;
+    setBusy(false);
+    questionFile.disabled = false;
+    retryQuestion.hidden = false;
+  }
+}
+
+retryQuestion.onclick = () => { if (questionAudio) void transcribeQuestion(questionAudio); };
+questionFile.onchange = () => {
+  const [file] = questionFile.files;
+  questionFile.value = '';
+  if (file) void transcribeQuestion(file);
+};
+byId('searchStandardAnswer').onclick = () => {
+  if (!question.value.trim()) {
+    question.focus();
+    return;
+  }
+  searchForStandardAnswer();
+};
+
 </script>
 </html>
