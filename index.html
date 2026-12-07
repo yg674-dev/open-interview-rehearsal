@@ -40,6 +40,10 @@
 </section>
 <section class="practice-card" id="recommendationPanel" aria-labelledby="review-title">
   <h2 id="review-title">2. 推荐答案</h2>
+  <div class="row" id="automaticAnswerControls">
+    <label><input type="checkbox" id="autoGenerateAnswer"> 转写后自动生成新答案</label>
+    <button id="prepareAnswerModel" type="button">准备生成模型</button>
+  </div>
   <p class="hint" id="generationStatus" role="status">答案由 Chrome 本地模型根据知识库生成。首次使用可能需要下载模型。</p>
   <div class="answer-text" id="generatedAnswer" hidden></div>
   <ol id="generationSources" aria-label="生成时参考的资料" hidden></ol>
@@ -609,7 +613,9 @@ function refreshGeneration() {
     activeGeneration.controller.abort();
     generationStatus.textContent = '题目已更新，可以重新生成。';
   }
-  generateButton.disabled = Boolean(activeGeneration) || Boolean(reviewRun) || !value;
+  generateButton.disabled = Boolean(activeGeneration) || Boolean(reviewRun) || preparingAnswer || !value;
+  generateButton.textContent = window.LanguageModel || portableReady ? '生成推荐答案' : '复制答题请求';
+  autoAnswer.disabled = !window.LanguageModel && !portableReady;
   stopGeneration.hidden = !activeGeneration || activeGeneration.controller.signal.aborted;
   if (generatedQuestion && value !== generatedQuestion) {
     generatedQuestion = '';
@@ -650,9 +656,9 @@ function showGeneratedAnswer(value, answer, evidence, cached = false) {
       : '已生成练习答案。知识库没有找到相关材料。';
 }
 
-generateButton.onclick = async () => {
+async function generateAnswer({ automatic = false } = {}) {
   const value = question.value.trim();
-  if (!value || activeGeneration || reviewRun) return;
+  if (!value || activeGeneration || reviewRun || preparingAnswer) return;
   const evidence = collectEvidence(value);
   const cacheKey = JSON.stringify([value, evidence]);
   const cached = answerCache.get(cacheKey);
@@ -660,8 +666,8 @@ generateButton.onclick = async () => {
     showGeneratedAnswer(value, cached, evidence, true);
     return;
   }
-  if (!window.LanguageModel) {
-    await copyPrompt.onclick();
+  if (!window.LanguageModel && !portableReady) {
+    if (!automatic) await copyPrompt.onclick();
     return;
   }
 
@@ -674,22 +680,30 @@ generateButton.onclick = async () => {
   refreshGeneration();
   let session;
   try {
-    generationStatus.textContent = '正在准备本地模型…';
-    session = await getAnswerSession();
-    if (controller.signal.aborted) return;
-    generationStatus.textContent = '正在生成，可先看已输出的内容。';
     const prompt = generationPrompt(value, evidence);
     let answer = '';
-    if (typeof session.promptStreaming === 'function') {
-      for await (const chunk of session.promptStreaming(prompt, { signal: controller.signal })) {
-        if (controller.signal.aborted) return;
-        answer += chunk;
-        generated.textContent = answer;
-        generated.hidden = !answer.trim();
-        generatedQuestion = value;
+    const append = chunk => {
+      if (controller.signal.aborted) return;
+      answer += chunk;
+      generated.textContent = answer;
+      generated.hidden = !answer.trim();
+      generatedQuestion = value;
+    };
+    if (window.LanguageModel) {
+      generationStatus.textContent = '正在准备本地模型…';
+      session = await getAnswerSession();
+      if (controller.signal.aborted) return;
+      generationStatus.textContent = '正在生成新答案…';
+      if (typeof session.promptStreaming === 'function') {
+        for await (const chunk of session.promptStreaming(prompt, { signal: controller.signal })) append(chunk);
+      } else {
+        answer = await session.prompt(prompt, { signal: controller.signal });
       }
     } else {
-      answer = await session.prompt(prompt, { signal: controller.signal });
+      await usePortableModel('generate', {
+        prompt, signal: controller.signal, chunk: append,
+        progress: text => { generationStatus.textContent = text; }
+      });
     }
     if (controller.signal.aborted) return;
     answer = answer.trim();
@@ -700,15 +714,20 @@ generateButton.onclick = async () => {
   } catch {
     if (controller.signal.aborted) return;
     generated.hidden = true;
-    generationStatus.textContent = '本地模型暂时无法完成这道题。你可以重试，或复制题目和资料到 Claude 或 ChatGPT 生成。';
+    generationStatus.textContent = automatic && window.LanguageModel
+      ? '自动生成暂不可用。首次使用可先点「准备生成模型」，再重试。'
+      : '本地模型暂时无法完成这道题。可重试或复制题目和资料。';
     copyPrompt.hidden = false;
   } finally {
     session?.destroy();
     activeGeneration = undefined;
     refreshGeneration();
     refreshReview();
+    flushAutomaticAnswer();
   }
-};
+}
+
+generateButton.onclick = () => generateAnswer();
 
 stopGeneration.onclick = () => {
   activeGeneration?.controller.abort();
@@ -720,6 +739,7 @@ window.addEventListener('pagehide', () => {
   reviewRun?.controller.abort();
   baseModelSession?.destroy();
   baseModelSession = undefined;
+  closePortableModel(new Error('页面已关闭。'));
 });
 copyPrompt.onclick = async () => {
   const value = question.value.trim();
@@ -846,6 +866,7 @@ async function analyzeReply() {
     reviewRun = undefined;
     refreshGeneration();
     refreshReview();
+    flushAutomaticAnswer();
   }
 }
 
@@ -865,11 +886,163 @@ reviewCopy.onclick = async () => {
     reviewStatus.textContent = '请长按下方文字复制，再粘贴到你选用的 AI。';
   }
 };
-if (!window.LanguageModel) {
-  generateButton.textContent = '复制答题请求';
-  reviewButton.textContent = '复制复盘请求';
-  generationStatus.textContent = '题库标准答案会自动展示。若要生成新答案，可复制题目和资料到你常用的 AI。';
+if (!window.LanguageModel) reviewButton.textContent = '复制复盘请求';
+const localGenerationSource = `
+import { env, pipeline, TextStreamer, InterruptableStoppingCriteria } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1";
+env.allowLocalModels = false;
+env.useBrowserCache = true;
+env.backends.onnx.wasm.numThreads = 1;
+let generator, stopping;
+self.onmessage = async ({ data }) => {
+  if (data.type === "cancel") {
+    stopping?.interrupt();
+    return;
+  }
+  const send = (type, text) => self.postMessage({ id: data.id, type, text });
+  try {
+    if (!generator) {
+      const adapter = await navigator.gpu?.requestAdapter();
+      if (!adapter?.features.has("shader-f16")) throw new Error("此设备暂不支持手机答题模型所需的 WebGPU。");
+      send("status", "首次使用，正在下载本地答题模型…");
+      generator = await pipeline("text-generation", "onnx-community/Qwen2.5-0.5B-Instruct-ONNX-MHA", {
+        device: "webgpu", dtype: "q4f16",
+        progress_callback: event => {
+          if (event.status === "progress" && event.total && event.file?.endsWith(".onnx")) {
+            send("status", "正在下载本地答题模型 " + Math.round(100 * event.loaded / event.total) + "%");
+          }
+        }
+      });
+    }
+    if (data.type === "prepare") {
+      send("done");
+      return;
+    }
+    stopping = new InterruptableStoppingCriteria();
+    const streamer = new TextStreamer(generator.tokenizer, {
+      skip_prompt: true, skip_special_tokens: true,
+      callback_function: text => send("chunk", text)
+    });
+    send("status", "正在生成新答案…");
+    await generator([{ role: "user", content: data.prompt }], {
+      max_new_tokens: 360, do_sample: false, streamer, stopping_criteria: stopping
+    });
+    send("done");
+  } catch (error) {
+    send("error", error.message || "本地答题模型启动失败。");
+  } finally {
+    stopping = undefined;
+  }
+};
+`;
+
+const autoAnswer = byId('autoGenerateAnswer');
+const prepareAnswer = byId('prepareAnswerModel');
+let localGenerationWorker, localRequest, localSequence = 0;
+let portableReady = false, preparingAnswer = false, queuedQuestion = '';
+
+function closePortableModel(error) {
+  localGenerationWorker?.terminate();
+  localGenerationWorker = undefined;
+  portableReady = false;
+  localRequest?.finish(error);
 }
+
+function usePortableModel(type, { prompt, signal, progress, chunk } = {}) {
+  if (localRequest) return Promise.reject(new Error('本地模型正在处理另一道题。'));
+  if (signal?.aborted) return Promise.reject(new Error('已停止生成。'));
+  if (!localGenerationWorker) {
+    const url = URL.createObjectURL(new Blob([localGenerationSource], { type: 'text/javascript' }));
+    try {
+      localGenerationWorker = new Worker(url, { type: 'module', name: 'interview-answer' });
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    localGenerationWorker.onerror = () => closePortableModel(new Error('无法加载手机答题模型。'));
+    localGenerationWorker.onmessage = ({ data }) => {
+      const request = localRequest;
+      if (!request || data.id !== request.id) return;
+      if (data.type === 'chunk') request.chunk?.(data.text);
+      if (data.type === 'status') request.progress?.(data.text);
+      if (data.type === 'done') request.finish();
+      if (data.type === 'error') request.finish(new Error(data.text));
+    };
+  }
+  return new Promise((resolve, reject) => {
+    const id = ++localSequence;
+    let timeout;
+    const abort = () => closePortableModel(new Error('已停止生成。'));
+    const finish = error => {
+      clearTimeout(timeout);
+      signal?.removeEventListener('abort', abort);
+      localRequest = undefined;
+      if (error) reject(error);
+      else resolve();
+    };
+    timeout = setTimeout(() => closePortableModel(new Error('生成模型等待超时。可检查网络后重试。')), 240000);
+    localRequest = { id, finish, progress, chunk };
+    signal?.addEventListener('abort', abort, { once: true });
+    try {
+      localGenerationWorker.postMessage({ id, type, prompt });
+    } catch (error) {
+      closePortableModel(error);
+    }
+  });
+}
+
+function requestAutomaticAnswer() {
+  if (!autoAnswer.checked || !question.value.trim()) return;
+  queuedQuestion = question.value.trim();
+  flushAutomaticAnswer();
+}
+
+function flushAutomaticAnswer() {
+  if (activeGeneration || reviewRun || preparingAnswer || !queuedQuestion) return;
+  const value = queuedQuestion;
+  queuedQuestion = '';
+  if (value === question.value.trim() && autoAnswer.checked) void generateAnswer({ automatic: true });
+}
+
+prepareAnswer.onclick = async () => {
+  if (preparingAnswer || activeGeneration || reviewRun) return;
+  preparingAnswer = true;
+  prepareAnswer.disabled = true;
+  try {
+    if (window.LanguageModel) {
+      const session = await getAnswerSession();
+      session.destroy();
+    } else {
+      await usePortableModel('prepare', { progress: text => { generationStatus.textContent = text; } });
+      portableReady = true;
+    }
+    autoAnswer.checked = true;
+    generationStatus.textContent = '模型已就绪。转写或搜索后会自动生成新答案。';
+    requestAutomaticAnswer();
+  } catch (error) {
+    generationStatus.textContent = error.message || '模型准备失败。可以先查看题库标准答案。';
+  } finally {
+    preparingAnswer = false;
+    prepareAnswer.disabled = false;
+    refreshGeneration();
+    flushAutomaticAnswer();
+  }
+};
+
+autoAnswer.onchange = () => {
+  if (autoAnswer.checked) requestAutomaticAnswer();
+  else queuedQuestion = '';
+};
+
+if (window.LanguageModel) {
+  autoAnswer.checked = true;
+} else if (navigator.gpu && window.Worker) {
+  prepareAnswer.textContent = '启用手机实时生成';
+  autoAnswer.disabled = true;
+  generationStatus.textContent = '可启用手机本地模型。首次下载约 480 MB，建议连接 Wi-Fi；题库标准答案可先看。';
+} else {
+  byId('automaticAnswerControls').hidden = true;
+  generationStatus.textContent = '此浏览器暂不支持在本页生成新答案，题库标准答案仍会自动显示。';
+}
+
 refreshReview();
 
 refreshGeneration();
@@ -1001,7 +1174,8 @@ async function transcribeQuestion(blob) {
     }
     question.value = text;
     const matched = searchForStandardAnswer();
-    speechStatus.textContent = matched ? '转写完成，已在下方显示参考答案。' : '转写完成，已自动搜索题库和知识库。';
+    speechStatus.textContent = matched ? '转写完成，已在下方显示题库标准答案。' : '转写完成，已自动搜索题库和知识库。';
+    requestAutomaticAnswer();
   } catch (error) {
     speechStatus.textContent = error.message || '转写失败，可重新转写或手动输入。';
   } finally {
@@ -1024,6 +1198,7 @@ byId('searchStandardAnswer').onclick = () => {
     return;
   }
   searchForStandardAnswer();
+  requestAutomaticAnswer();
 };
 
 </script>

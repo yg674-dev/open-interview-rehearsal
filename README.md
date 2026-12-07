@@ -10,7 +10,7 @@ An open-source practice room for senior product manager and AI PM interviews. Th
 
 Desktop Chrome can capture audio from a selected browser tab when tab audio is shared. On phones, open the HTTPS site in Safari or Chrome and allow microphone access when starting a recording. When question recording ends, the browser transcribes the recorded audio, searches the embedded knowledge base, and opens the closest matching practice answer. You can also choose a saved audio file or correct the transcript and search again. The first transcription downloads a Whisper model over the network; audio is processed in the browser. Recordings are available for playback and download.
 
-Generation and review use the built-in model in supported desktop Chrome installations. When the model is unavailable, the site prepares a prompt with the question and relevant material for you to copy to an AI service of your choice. Browsing the built-in answers and using the site require no account.
+After transcription, the studio can generate a new answer from the question and relevant knowledge while showing any matching reference answer immediately. Desktop Chrome uses its built-in model where available. On compatible phones, enable the local generator first. It requires WebGPU with shader-f16 support and downloads a roughly 480 MB model on first use. If generation is unavailable, the studio can prepare a prompt to copy to an AI service of your choice. Desktop Chrome also supports model-based review. Browsing the built-in answers and using the site require no account.
 
 ## Source and license
 
