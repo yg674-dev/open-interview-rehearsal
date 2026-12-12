@@ -14,4 +14,6 @@ After transcription, the studio can generate a new answer from the question and 
 
 ## Source and license
 
+For product design questions, the app applies the Design a Product framework in both recommended answers and feedback. It first scores behavioral segments on TAM, frequency, and spend, then scores the selected segment’s pain points on affected users, severity, and the gap in existing solutions. Each round multiplies three 1–5 scores. A framework selector lets you override automatic detection.
+
 The app is a single HTML file with embedded question and knowledge data. Study cases are original practice examples based on linked public sources. Source material retains its original licensing. The project code and original practice materials are available under the [MIT License](LICENSE).
